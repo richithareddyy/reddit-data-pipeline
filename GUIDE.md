@@ -16,6 +16,7 @@ The problem is making repeated archive loads both inspectable and safe to rerun:
 
 ## Contents
 
+- [How it works: merge and tests](#how-it-works-merge-and-tests)
 - [Architecture](#architecture)
 - [Quick start](#quick-start)
 - [Data model](#data-model)
@@ -28,7 +29,14 @@ The problem is making repeated archive loads both inspectable and safe to rerun:
 - [Configuration](#configuration)
 - [Testing](#testing)
 - [Reliability](#reliability)
+- [Boundaries](#boundaries)
 - [Project structure](#project-structure)
+
+## How it works: merge and tests
+
+The merge uses a small set of columns to identify duplicates and rejected rows, rather than sorting complete records. Loads into an empty database also drop the foreign keys and secondary indexes first, then rebuild them after loading, which validates every foreign key. The [guide](GUIDE.md) explains the bulk-load settings and reported benchmark.
+
+The 90 tests cover validation, the data generator, repeat loads, newer-record updates, compressed input, derived authors, concurrent runs, loads interrupted at six phase boundaries, and download paging, retries and resume against a fake API. Twenty-one of them need PostgreSQL and are skipped without `TEST_DATABASE_URL`. GitHub Actions runs ruff, all 90 tests, a Docker build, a small load, and the commands above on Linux. Thirteen quality checks inspect the loaded database.
 
 ## Architecture
 
@@ -80,6 +88,16 @@ Other commands:
 The CLI can also be called directly: `docker compose run --rm pipeline --help`.
 
 The pipeline container writes to `./data`, so the `make` targets create that directory and run the container as the calling user. To call Compose directly on Linux, create `./data` yourself and pass your IDs, for example `HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose run --rm pipeline generate --out /data`. Without them the container runs as 1000:1000.
+
+### Local run notes
+
+Requires Docker with Compose v2 or newer and `make`. From the repository root:
+
+The first command creates sample data with deliberately injected defects. `make load` starts PostgreSQL, loads `./data`, and reports accepted records, rejections, and quality checks. Error-level quality failures produce a nonzero exit status. `make report` reprints the latest run, and `make test` runs the test suite in Docker. The `make` targets run the pipeline container as your own user, so the files in `./data` belong to you; calling `docker compose run` directly on Linux needs `HOST_UID` and `HOST_GID` set (see the [guide](GUIDE.md#quick-start)).
+
+To change the database credentials or host port, copy `.env.example` to `.env` before the first start. The `ETL_*` settings in the [guide](GUIDE.md#configuration) are read by the CLI, but Compose does not pass them to the container; set them with `docker compose run -e`.
+
+For your own archives, see the [input format](GUIDE.md#using-real-reddit-dumps). Plain, gzip, and Zstandard-compressed newline-delimited JSON are supported.
 
 ## Data model
 
@@ -209,6 +227,12 @@ This snapshot is everything the API returned, not a certified complete copy of t
 
 Downloading again with the current `fetch` produces a snapshot with a recorded end time and a `complete` flag, whose limits are described [below](#using-real-reddit-dumps).
 
+### Download and load notes
+
+A new download will contain different records. `fetch` now fixes a snapshot end time and marks the download incomplete if any single second holds a full page of records (100) or more, because the API cannot page within a second. It cannot detect records the archive itself lacks.
+
+The download has no authors file, so `make load-real` passes `--derive-authors`, which builds the authors table from names in the posts and comments (82,383 here); their account IDs, karma and creation dates are left unknown. The first real load also exposed a validator bug: Reddit's `<subreddit>-ModTeam` account names can exceed the 20-character username limit, so all 9,203 comments from `dataengineering-ModTeam` were rejected as invalid until the rule was fixed. One of them is still rejected because its post is missing. The downloaded data is not committed.
+
 ## Using real Reddit dumps
 
 Put one file per entity in the data directory, named after the entity:
@@ -274,6 +298,12 @@ A GitHub Actions workflow ([`.github/workflows/ci.yml`](.github/workflows/ci.yml
 - **Safe to re-run.** Upserts only apply strictly newer data, so re-running after a failure or re-loading an overlapping dump never duplicates or regresses rows.
 
 The supplied Compose settings and load session favor a local bulk-load experiment (`wal_level=minimal`, no replication, and asynchronous commits), and Compose publishes PostgreSQL on all host interfaces with default credentials. They are not a production durability or replication configuration. `fetch` is a one-off archive download; there is no scheduler or live Reddit API collector in this repository.
+
+## Boundaries
+
+The published 18.9-million-line benchmark uses generated data. `make generate SCALE=full` reproduces the input, and reloading it reproduces every count. The timing does not reproduce reliably: the reported 345 seconds was 349 in a second run, but a later run on the same machine, busy and on battery, took 837. The raw timing logs are not committed. Treat it as a reported development measurement, not a production throughput guarantee. The real-data run above is about 27 times smaller.
+
+Each record type commits separately, so a failed comment load can leave communities, authors and posts already loaded. The Compose configuration favors local bulk loading, not production durability or replication, and it publishes PostgreSQL on all host interfaces with default credentials. Rejected records are kept in the database as excerpts or normalized copies, which can include usernames and text. `make fetch` downloads one subreddit's archive from the Arctic Shift API; there is no scheduler or live Reddit collector.
 
 ## Project structure
 
